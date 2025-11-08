@@ -1,0 +1,321 @@
+#define INV_control_freq                1000    // Hz
+#define GUI_senddata_freq               1000    // Hz
+#define Speed_time0ut                   2     // sec
+
+#define INV_control_compareValue        (1000/INV_control_freq)    // ms
+#define max_GUI_counter                 (INV_control_freq/GUI_senddata_freq)
+#define max_SpeedTimeout_counter        (INV_control_freq*Speed_time0ut)
+
+// Thêm định nghĩa cho đọc loadcell
+#define LOADCELL_SAMPLE_INTERVAL        1     // ms - đọc mỗi 1ms
+#define MAX_LOADCELL_SAMPLES            100   // Số mẫu tối đa lưu trữ
+
+uint8_t GUI_counter;
+uint8_t SpeedTimeout_counter;
+
+// Khai báo cho proximity
+int Proximity = 2;                              // Chân kéo pullup
+volatile unsigned long LastPulseTime = 0;       // Thời gian xung cuối
+float RPM = 0;                                  // Tốc độ
+//unsigned int delaytime = 1000000;             // Thời gian chờ 1s    
+volatile unsigned long PulsePeriod = 0;         // Chu kỳ giữa các xung
+volatile bool          FlagPulse = false;       // Cờ báo có xung mới
+volatile int           Pulse = 0;               //  xung
+volatile unsigned long StartTime;
+volatile unsigned long CurrentTime;
+volatile unsigned long StartCal;
+volatile unsigned long endCal;
+volatile unsigned long start = 0;
+
+float TargetFrequency = 0.0;           // Tần số mục tiêu
+float CurrentFrequency = 0.0;          // Tần số hiện tại
+float RampRate = 0.0;                  // Tốc độ tăng/giảm (Hz/chu kỳ)
+const float RAMP_TIME_PER_HZ = 1.0;    // Thời gian ramping: 1 giây cho mỗi 1Hz (có thể thay đổi)
+bool IsRamping = false;                // Cờ đang trong quá trình ramping
+
+
+// uart variables
+char read_buffer[6];
+byte *p_num;
+float num_float;
+
+// Khai báo điều khiển Inverter 
+float Frequency = 0.0;                           // Giá trị nhập vào // giá trị nhập vào sẽ là V được tính toán từ excel để phù hợp với parameter                         
+const float MAX_RPM = 1800;                     // RPM tối đa đơn vị Revolution per minutes
+const float MIN_RPM = 0;                        // RPM tối thiểu 
+float OutputBytes;                              // Ghi bytes
+
+//Khai báo đọc loadcell
+float LoadCellKG = 0;
+float LoadCellByte = 0;
+
+// ===== THÊM MỚI: Biến cho thuật toán lấy trung bình loadcell =====
+float LoadCellSamples[MAX_LOADCELL_SAMPLES];    // Mảng lưu các mẫu
+uint8_t SampleIndex = 0;                         // Chỉ số mẫu hiện tại
+uint8_t TotalSamples = 0;                        // Tổng số mẫu đã lấy
+unsigned long LastLoadCellReadTime = 0;          // Thời điểm đọc loadcell lần cuối
+bool NewRotationStarted = false;                 // Cờ báo bắt đầu vòng mới
+float LoadCellKG_Average = 0;                    // Giá trị trung bình để gửi
+bool AverageReady = false;                       // Cờ báo có giá trị trung bình mới
+// ================================================================
+
+void ProximityISR()
+{     
+   StartTime = micros();
+   PulsePeriod = StartTime - LastPulseTime;
+   LastPulseTime = StartTime;
+   Pulse++;
+   SpeedTimeout_counter = 0;                            
+   FlagPulse = true;
+   
+   // ===== THÊM MỚI: Đánh dấu bắt đầu vòng quay mới =====
+   NewRotationStarted = true;
+   // ====================================================
+}
+
+void frequency()
+{
+  OutputBytes =    (Frequency*4095)/70;                             // mở bảng excel tính Voltage
+  OutputBytes = constrain(OutputBytes, 0, 4000);
+  analogWrite(A0, OutputBytes);
+}
+
+// Hàm tính toán và cập nhật ramping
+void UpdateRamping()
+{
+  if (IsRamping)
+  {
+    // Nếu chưa đạt tần số mục tiêu
+    if (abs(TargetFrequency - CurrentFrequency) > 0.01) // Ngưỡng 0.01Hz
+    {
+      CurrentFrequency += RampRate;
+      
+      // Kiểm tra không vượt quá target
+      if (RampRate > 0 && CurrentFrequency > TargetFrequency)
+        CurrentFrequency = TargetFrequency;
+      else if (RampRate < 0 && CurrentFrequency < TargetFrequency)
+        CurrentFrequency = TargetFrequency;
+      
+      Frequency = CurrentFrequency;
+    }
+    else
+    {
+      // Đã đạt target
+      CurrentFrequency = TargetFrequency;
+      Frequency = TargetFrequency;
+      IsRamping = false;
+    }
+  }
+}
+
+// Hàm khởi động ramping khi có giá trị mới
+void StartRamping(float newFrequency)
+{
+  TargetFrequency = newFrequency;
+  float frequencyDifference = TargetFrequency - CurrentFrequency;
+  
+  // Tính thời gian ramping dựa trên độ chênh lệch
+  // Ví dụ: chênh 20Hz -> ramping 20 giây
+  float rampTime = abs(frequencyDifference) * RAMP_TIME_PER_HZ; // giây
+  
+  // Tính số chu kỳ control cần thiết
+  float totalCycles = rampTime * INV_control_freq; // số chu kỳ
+  
+  // Tính tốc độ tăng mỗi chu kỳ
+  if (totalCycles > 0)
+    RampRate = frequencyDifference / totalCycles; // Hz/chu kỳ
+  else
+    RampRate = frequencyDifference; // Nhảy trực tiếp nếu không đủ thời gian
+  
+  IsRamping = true;
+}
+
+
+
+void CalculateRPM() 
+{
+  noInterrupts();                               // Tạm dừng interrupt để đọc dữ liệu an toàn
+  unsigned long TempPulsePeriod = PulsePeriod;
+  PulsePeriod=0;
+  interrupts();                                 // Bật lại interrupt
+  if (TempPulsePeriod > 0)                      // Tính RPM dựa trên chu kỳ xung
+    {                  
+    float PulsesPerSecond = 1000000.0 / TempPulsePeriod;
+    RPM = PulsesPerSecond * 60.0;               // Chuyển sang phút           
+    if (RPM > 1700)
+      {
+      Frequency = 0;                             // Reset nếu quá cao (có thể là nhiễu)
+      }
+    }     
+}
+
+// ===== SỬA ĐỔI: Hàm Loadcell cũ giữ nguyên để đọc giá trị tức thời =====
+void Loadcell()
+{
+    LoadCellByte = analogRead(A1);
+    LoadCellKG = ((LoadCellByte/16383.0)*400.0);
+} 
+
+// ===== THÊM MỚI: Hàm đọc và lưu mẫu loadcell mỗi 1ms =====
+void SampleLoadCell()
+{
+  unsigned long currentTime = millis();
+  
+  // Kiểm tra nếu đã qua 1ms kể từ lần đọc cuối
+  if (currentTime - LastLoadCellReadTime >= LOADCELL_SAMPLE_INTERVAL)
+  {
+    LastLoadCellReadTime = currentTime;
+    
+    // Đọc giá trị loadcell
+    LoadCellByte = analogRead(A1);
+    float tempKG = ((LoadCellByte/16383.0)*400.0);
+    
+    // Lưu vào mảng
+    LoadCellSamples[SampleIndex] = tempKG;
+    SampleIndex++;
+    
+    // Tăng tổng số mẫu (giới hạn tối đa)
+    if (TotalSamples < MAX_LOADCELL_SAMPLES)
+      TotalSamples++;
+    
+    // Reset chỉ số nếu vượt quá
+    if (SampleIndex >= MAX_LOADCELL_SAMPLES)
+      SampleIndex = 0;
+  }
+}
+
+// ===== THÊM MỚI: Tính trung bình khi hoàn thành 1 vòng =====
+void ProcessRotationComplete()
+{
+  if (NewRotationStarted && TotalSamples > 0)
+  {
+    // Tính trung bình
+    float sum = 0;
+    for (uint8_t i = 0; i < TotalSamples; i++)
+    {
+      sum += LoadCellSamples[i];
+    }
+    
+    LoadCellKG_Average = sum / TotalSamples;
+    AverageReady = true;
+    
+    // Reset để bắt đầu vòng mới
+    SampleIndex = 0;
+    TotalSamples = 0;
+    NewRotationStarted = false;
+  }
+}
+// ================================================================
+
+void ControlInverter()
+{
+  if (Serial.available() >= 7)
+  {
+    switch (Serial.read())
+    {      
+      case 'r': 
+        { 
+          if (Serial.read() == 'm')
+          {
+            Serial.readBytes(read_buffer, 5);
+            if (read_buffer[4] == ';')
+            {
+              float newFreq = split_num_float();
+              StartRamping(newFreq);
+            }
+          }
+          break;
+        }                                                                                                                                          
+    }  
+  }
+}
+
+// ===== SỬA ĐỔI: Gửi giá trị trung bình thay vì giá trị tức thời =====
+void send_data()
+{
+  Serial.print("lo");
+  send_num_float(LoadCellKG_Average);  // Gửi giá trị trung bình
+  Serial.print("vp");
+  send_num_float(RPM);
+  Serial.print("ad");
+  send_num_float(LoadCellByte);
+  
+  // Reset cờ sau khi gửi
+  AverageReady = false;
+}
+
+void send_num_float(float send_num_float)
+{  
+  p_num = (byte*)&send_num_float; 
+  Serial.print((char)*(p_num + 3));
+  Serial.print((char)*(p_num + 2));
+  Serial.print((char)*(p_num + 1));
+  Serial.print((char)*p_num);
+  Serial.print(';');
+}
+
+float split_num_float()
+{
+  p_num = (byte*)&num_float;
+  *(p_num + 3) = read_buffer[0];
+  *(p_num + 2) = read_buffer[1];
+  *(p_num + 1) = read_buffer[2];
+  *p_num = read_buffer[3];
+  return num_float;
+}
+
+void setup() 
+{
+  Serial.begin(115200);
+  analogReadResolution(14);                   //change to 14-bit resolution
+  analogWriteResolution(12);                  //change to 12-bit resolution
+  pinMode(Proximity, INPUT);
+  attachInterrupt(digitalPinToInterrupt(Proximity), ProximityISR , FALLING);                //LOW: thấp, HIGH: cao, RISING: thấp sang cao, FALLING: cao sang thấp
+  
+  // ===== THÊM MỚI: Khởi tạo biến loadcell =====
+  LastLoadCellReadTime = millis();
+  // ============================================
+ }
+
+void loop() 
+{
+ start = millis();
+ if ((start - endCal) > INV_control_compareValue)
+  {
+    endCal = start;
+    UpdateRamping();
+    GUI_counter++;
+    if (GUI_counter == max_GUI_counter)
+    {
+      GUI_counter = 0;
+      
+      // ===== SỬA ĐỔI: Chỉ gửi khi có giá trị trung bình mới =====
+      if (AverageReady)
+      {
+        send_data();
+      }
+      // =========================================================
+    }
+    SpeedTimeout_counter++;
+    if (SpeedTimeout_counter == max_SpeedTimeout_counter)
+    {
+       RPM = 0;
+    }
+  }
+ if (FlagPulse) 
+ {
+  CalculateRPM();
+  FlagPulse = false;
+  
+  // ===== THÊM MỚI: Xử lý khi hoàn thành 1 vòng =====
+  ProcessRotationComplete();
+  // =================================================
+ }
+  
+  // ===== THÊM MỚI: Lấy mẫu loadcell liên tục mỗi 1ms =====
+  SampleLoadCell();
+  // ======================================================
+  
+  ControlInverter();
+  frequency();
+}
